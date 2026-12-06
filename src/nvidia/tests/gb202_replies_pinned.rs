@@ -24,6 +24,15 @@
 //!   (`0x3a`) untouched instead of `NV_ERR_NOT_SUPPORTED`. No other command
 //!   in the sweep changed.
 //!
+//! The private digest was moved on purpose:
+//! - By populating the live-verified `[O]` R580 (`581.80`, `0xC115`)
+//!   `UMDRIVERPRIVATE_SIZE_582` field offsets (SM geometry, GPU/board IDs,
+//!   VRAM bytes, RM class list, driver version `58180`, D3D12 flags, UTF-16LE
+//!   adapter name, and ASCII short name) instead of leaving them zeroed and
+//!   writing `62147` at the R620 offset `+0xBCC0`. Neither
+//!   `UMDRIVERPRIVATE_SIZE_621` (`0xCDF8`) nor `UMDRIVERPRIVATE_COMPACT_SIZE`
+//!   (`0x040D`) changed.
+//!
 //! The second half checks the other direction: chips that are not GB202 do
 //! not receive the GB202 values.
 use nv_win_abi::wddm::{
@@ -113,7 +122,7 @@ fn private_digest(id: Option<ProbedIdentity>) -> u64 {
 }
 
 const GB202_CONTROL_DIGEST: u64 = 0x6a33_0860_8849_660a;
-const GB202_PRIVATE_DIGEST: u64 = 0x5df3_78ee_388b_0e63;
+const GB202_PRIVATE_DIGEST: u64 = 0xe0e6_19ee_97cb_d46f;
 
 #[test]
 fn gb202_replies_are_the_captured_bytes() {
