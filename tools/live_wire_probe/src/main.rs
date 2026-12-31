@@ -1103,6 +1103,12 @@ fn main() {
 
         // Test RM_ALLOC_INLINE (0x0500002a) over D3DKMTEscape (exact 621.01 nvcuda64.dll 0x1802844e0 sequence)
         for (mode_lbl, dev_h) in [("hDevice=0", 0u32), ("hDevice=valid", h_device)] {
+            if mode_lbl == "hDevice=valid" && dev_h == 0 {
+                eprintln!(
+                    "  [D3DKMT] Skipping RM_ALLOC_INLINE(hDevice=valid): D3DKMTCreateDevice returned hDevice=0"
+                );
+                continue;
+            }
             let sz = NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE + 4; // 0x4c
             let mut buf = vec![0u8; sz];
             make_nvl_header(esc_id::RM_ALLOC_INLINE, sz as u32, 0)

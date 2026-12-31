@@ -3390,7 +3390,7 @@ fn write_r580_class_list(
         (UMDRIVERPRIVATE_OFF_DRV_VER_580 - UMDRIVERPRIVATE_OFF_CLASS_LIST_580) / 4;
     let list_buf = &mut out[UMDRIVERPRIVATE_OFF_CLASS_LIST_580..UMDRIVERPRIVATE_OFF_DRV_VER_580];
     let count: u32 = match identity.map(|id| id.arch_family) {
-        Some(ArchFamily::Blackwell2) | None => {
+        Some(ArchFamily::Blackwell2) | None if controls::specs_are_gb202(identity) => {
             let n = classes::GB202.len().min(R580_CLASS_LIST_MAX);
             for (slot, &cls) in list_buf
                 .as_chunks_mut::<4>()
@@ -3441,9 +3441,9 @@ fn write_r580_class_list(
             )
             .unwrap_or(0)
         }
-        // Architectures without a verified class database report 0 rather than
-        // advertising an unverified placeholder class list.
-        Some(_) => 0,
+        // Architectures without a verified class database (including unmeasured
+        // Blackwell2 dies) report 0 rather than advertising an unverified class list.
+        _ => 0,
     };
     out[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
         .copy_from_slice(&count.to_le_bytes());
@@ -3668,7 +3668,7 @@ pub fn fill_umdriver_private_with_inventory(
             Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 128),
             Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 128),
             Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => (0x0a04, 128),
-            Some(_) => (0, if sm_count == 0 { 0 } else { 128 }),
+            Some(_) => (0, 0),
         };
         let total_lanes = sm_count.saturating_mul(cores_per_sm);
         out[UMDRIVERPRIVATE_OFF_SM_COUNT_580..UMDRIVERPRIVATE_OFF_SM_COUNT_580 + 4]
@@ -7224,8 +7224,8 @@ pub(crate) mod tests {
             b"GV100\0"
         );
 
-        // 2b. Live-verified [O] R580 (581.80, 0xC115) wire parity for 0x1DF0 (GV100GL-B, MCDM),
-        //     0x2803 (AD106-A, WDDM), Turing (TU102), and Ampere (GA100 / GA102).
+        // 2b. Live-verified [O] R580 (581.80, 0xC115) wire parity for 0x1DF0 (GV100GL-B, MCDM)
+        //     and 0x2803 (AD106-A, WDDM).
         let rd32 =
             |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
         let rd64 =
@@ -7360,7 +7360,9 @@ pub(crate) mod tests {
         }
         assert!(ad106_buf[0x3df8..0x3e48].iter().all(|&b| b == 0));
 
-        // Turing (TU102), Ampere (GA100 / GA102), and unmeasured GB203 R580 SM geometry
+        // 2c. Offline [V] R580 geometry & class-list consistency checks (matching `controls.rs`
+        //     and unmeasured-die policy, not live Windows 581.80 captures) for Turing (TU102),
+        //     Ampere (GA100 / GA102), unmeasured Blackwell2 (GB203), and Blackwell1 (GB100).
         for (chip_id, family, exp_arch, exp_sms, exp_warps, exp_lanes, exp_compute_cls) in [
             (
                 0x162u32,
@@ -7369,7 +7371,7 @@ pub(crate) mod tests {
                 68u32,
                 32u32,
                 68 * 64,
-                0xc5c0u32,
+                Some(0xc5c0u32),
             ),
             (
                 0x170u32,
@@ -7378,7 +7380,7 @@ pub(crate) mod tests {
                 108u32,
                 64u32,
                 108 * 64,
-                0xc6c0u32,
+                Some(0xc6c0u32),
             ),
             (
                 0x172u32,
@@ -7387,7 +7389,7 @@ pub(crate) mod tests {
                 82u32,
                 48u32,
                 82 * 128,
-                0xc7c0u32,
+                Some(0xc7c0u32),
             ),
             (
                 0x1b3u32,
@@ -7396,7 +7398,7 @@ pub(crate) mod tests {
                 0u32,
                 48u32,
                 0u32,
-                0xcec0u32,
+                None,
             ),
         ] {
             let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
@@ -7417,11 +7419,16 @@ pub(crate) mod tests {
             assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580), exp_warps);
             assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_TOTAL_LANES_580), exp_lanes);
             let cls = read_r580_classes(&buf);
-            assert!(cls.len() >= 90);
-            assert!(cls.contains(&exp_compute_cls));
+            if let Some(compute_cls) = exp_compute_cls {
+                assert!(cls.len() >= 90);
+                assert!(cls.contains(&compute_cls));
+            } else {
+                assert!(cls.is_empty());
+            }
         }
 
-        // Architectures without a verified class database report 0 classes (no placeholder list).
+        // Offline [V]: architectures without a verified class database or SM geometry report
+        // 0 classes and 0 synthesized total lanes.
         let gb100_boot42 = (0x1a0 << 20) | (0xa << 16) | (0x1 << 12);
         let gb100 = ProbedIdentity {
             boot0: 0,
@@ -7435,6 +7442,8 @@ pub(crate) mod tests {
         };
         let mut gb100_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
         fill_umdriver_private(Some(gb100), 1, 0x0100, &mut gb100_buf).unwrap();
+        assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_SM_ARCH_580), 0);
+        assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_TOTAL_LANES_580), 0);
         assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_CLASS_COUNT_580), 0);
         assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_CLASS_LIST_580), 0);
 
