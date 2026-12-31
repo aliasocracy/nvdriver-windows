@@ -275,12 +275,7 @@ pub const PRODUCTS: &[Product] = &[
         ArchFamily::Volta,
         Route::PreGsp,
     ),
-    p(
-        0x1df0,
-        "NVIDIA Tesla PG500-216",
-        ArchFamily::Volta,
-        Route::PreGsp,
-    ),
+    p(0x1df0, "Tesla PG500-216", ArchFamily::Volta, Route::PreGsp),
     // --- Turing (TU102 / TU104 / TU106 / TU116 / TU117) ---
     p(
         0x1e02,

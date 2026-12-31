@@ -339,8 +339,10 @@ fn probe_admin_rm_control_inline(
             );
             if ch.status == 0 {
                 dump_nonzero_dwords(name, &out_params, 20);
+                Some(out_params)
+            } else {
+                None
             }
-            Some(out_params)
         }
         Err(e) => {
             println!("  [NvAdmin] RM_CONTROL_INLINE 0x{cmd:08x} ({name}) FAILED err={e}");
@@ -456,7 +458,7 @@ fn probe_nv_admin_device() -> Option<u32> {
                 "  IOCTL 0x08DE0004 (mode={mode}): ok={ok} ret={ret} count={count} first_adapter_id=0x{first_id:08x}"
             );
             dump_nonzero_dwords(&format!("enum_mode_{mode}"), &out_buf, 12);
-            if count > 0 && found_adapter_ids.is_empty() {
+            if count > 0 {
                 let max_slots = ((out_buf.len() - 8) / 4).min(count as usize);
                 for i in 0..max_slots {
                     let off = 8 + i * 4;
@@ -570,11 +572,16 @@ fn probe_nv_admin_device() -> Option<u32> {
                             &id_info_v2,
                             "GPU_GET_ID_INFO_V2",
                         );
-                        let device_instance = id_info_out
+                        let Some(device_instance) = id_info_out
                             .as_ref()
                             .and_then(|v| v.get(8..12))
                             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
-                            .unwrap_or(idx as u32);
+                        else {
+                            eprintln!(
+                                "  [NvAdmin] Skipping gpu_id=0x{gpu_id:08x}: GPU_GET_ID_INFO_V2 failed; refusing to guess deviceInstance"
+                            );
+                            continue;
+                        };
 
                         // Alloc NV01_DEVICE_0 (0x80) via 0x0500002a (RM_ALLOC_INLINE, 56B NV0080_ALLOC_PARAMETERS)
                         let h_dev = 0x0000_1001u32 + idx as u32;

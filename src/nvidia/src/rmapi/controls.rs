@@ -545,6 +545,17 @@ pub(super) fn chip_specs(identity: Option<ProbedIdentity>) -> ChipSpecs {
             if let Some(name) = id.product_name() {
                 specs.name = name.as_bytes();
             }
+            // Live-verified [O] stock 581.80 measurements (reports/r580-live-v100-ada-wire-parity.md):
+            // - AD106-A GeForce RTX 4060 Ti (10de:2803): 34 SMs, 8188 MiB (0x1ffc00000 B), 128-bit bus.
+            // - GV100GL-B Tesla PG500-216 (10de:1df0): 72 SMs, 32768 MiB (0x800000000 B).
+            if id.pci_device_id == 0x2803 {
+                specs.vram_mb = 8_188;
+                specs.bus_width_bits = 128;
+                specs.sm_count = 34;
+            } else if id.pci_device_id == 0x1df0 {
+                specs.vram_mb = 32 * 1024;
+                specs.sm_count = 72;
+            }
             // Unverified offline estimate (unreachable live while start_gate admits Blackwell2 only):
             // GA102 RTX 3080 Ti (0x2208) is 12 GiB / 80 SMs rather than the 24 GiB / 82 SM RTX 3090 row.
             if id.pci_device_id == 0x2208 {

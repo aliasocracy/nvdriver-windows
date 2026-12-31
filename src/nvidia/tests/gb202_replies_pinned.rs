@@ -25,18 +25,20 @@
 //!   in the sweep changed.
 //!
 //! The private digest was moved on purpose:
-//! - By populating the live-verified `[O]` R580 (`581.80`, `0xC115`)
-//!   `UMDRIVERPRIVATE_SIZE_582` field offsets (SM geometry, GPU/board IDs,
-//!   VRAM bytes, RM class list, driver version `58180`, D3D12 flags, UTF-16LE
-//!   adapter name, and ASCII short name) instead of leaving them zeroed and
-//!   writing `62147` at the R620 offset `+0xBCC0`. Neither
-//!   `UMDRIVERPRIVATE_SIZE_621` (`0xCDF8`) nor `UMDRIVERPRIVATE_COMPACT_SIZE`
-//!   (`0x040D`) changed.
+//! - By isolating `UMDRIVERPRIVATE_SIZE_582` (`0xC115`) ahead of the R621
+//!   block and populating the live-verified `[O]` R580 (`581.80`) layout
+//!   (`GR_CACHE` at `+0x01EA`, SM geometry, GPU/board IDs at `+0x3C95..+0x3CF8`,
+//!   VRAM bytes at `+0xACA3`, full verified RM class list at `+0xACD3/+0xACD7`,
+//!   driver version `58180` at `+0xAFE3`, D3D12 flags, UTF-16LE adapter name,
+//!   and ASCII short name) instead of overlaying R621 offsets or writing
+//!   `62147` at `+0xBCC0`. Neither `UMDRIVERPRIVATE_SIZE_621` (`0xCDF8`) nor
+//!   `UMDRIVERPRIVATE_COMPACT_SIZE` (`0x040D`) changed.
 //!
 //! The second half checks the other direction: chips that are not GB202 do
 //! not receive the GB202 values.
 use nv_win_abi::wddm::{
-    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_SIZE_582, UMDRIVERPRIVATE_SIZE_621,
+    UMDRIVERPRIVATE_COMPACT_SIZE, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580, UMDRIVERPRIVATE_SIZE_582,
+    UMDRIVERPRIVATE_SIZE_621,
 };
 use nv_win_abi::NvStatus;
 use nv_win_core::gpu::chip_arch::{ArchFamily, BootId};
@@ -122,7 +124,7 @@ fn private_digest(id: Option<ProbedIdentity>) -> u64 {
 }
 
 const GB202_CONTROL_DIGEST: u64 = 0x6a33_0860_8849_660a;
-const GB202_PRIVATE_DIGEST: u64 = 0xe0e6_19ee_97cb_d46f;
+const GB202_PRIVATE_DIGEST: u64 = 0x9a18_cb2e_9d57_407b;
 
 #[test]
 fn gb202_replies_are_the_captured_bytes() {
@@ -387,13 +389,19 @@ fn firmware_framebuffer_length_replaces_the_row_on_other_chips_only() {
         "FBP count stays unreported"
     );
 
-    // The older full layout carries the same cached table at the same place.
+    // The older full layout carries the same cached table at the same place
+    // and updates its total VRAM field at +0xACA3.
     let mut older_before = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
     RmServer::new()
         .write_private(gb203, 1, &mut older_before)
         .unwrap();
     let mut older = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
     server.write_private(gb203, 1, &mut older).unwrap();
+    assert_eq!(rd64(&older_before, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580), 0);
+    assert_eq!(
+        rd64(&older, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580),
+        SIXTEEN_GIB
+    );
     assert_eq!(cached(&older_before, FB_CACHE, 0x07), 0);
     assert_eq!(cached(&older, FB_CACHE, 0x07), 16 << 20);
     assert_eq!(cached(&older, FB_CACHE, 0x08), 16 << 20);

@@ -3343,10 +3343,10 @@ pub fn fill_umdriver_private_with_cpu(
 }
 
 /// Local memory total and available (`+0xb968`, `+0xb970` and their low
-/// dwords at `+0xbcc4`, `+0xbcc8`, in the 621 layout only) and the size
-/// entries of the cached FB info table (at `+0x11ab` in both full layouts),
-/// from the framebuffer length a chip's own firmware reported. Never used
-/// for GB202, whose bytes are the stock capture.
+/// dwords at `+0xbcc4`, `+0xbcc8` in the 621 layout; `+0xaca3` in the 580
+/// layout) and the size entries of the cached FB info table (at `+0x11ab`
+/// in both full layouts), from the framebuffer length a chip's own firmware
+/// reported. Never used for GB202, whose bytes are the stock capture.
 fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [u8]) {
     if !matches!(
         out.len(),
@@ -3359,6 +3359,9 @@ fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [
         out[0xb970..0xb978].copy_from_slice(&bytes.to_le_bytes());
         out[0xbcc4..0xbcc8].copy_from_slice(&(bytes as u32).to_le_bytes());
         out[0xbcc8..0xbccc].copy_from_slice(&(bytes as u32).to_le_bytes());
+    } else if out.len() == UMDRIVERPRIVATE_SIZE_582 {
+        out[UMDRIVERPRIVATE_OFF_VRAM_BYTES_580..UMDRIVERPRIVATE_OFF_VRAM_BYTES_580 + 8]
+            .copy_from_slice(&bytes.to_le_bytes());
     }
     let kib = u32::try_from(bytes >> 10).unwrap_or(u32::MAX);
     for idx in [
@@ -3368,6 +3371,86 @@ fn write_reported_vram(identity: Option<ProbedIdentity>, bytes: u64, out: &mut [
         let val = capabilities::fb_entry_for_chip(idx, identity, kib);
         out[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
+}
+
+/// Populates the R580 (`0xC115`) RM class count (`+0xACD3`) and class ID list (`+0xACD7`)
+/// from the repository's verified class databases, bounded below `+0xAFE3` (`DRV_VER`).
+fn write_r580_class_list(
+    identity: Option<ProbedIdentity>,
+    arch_id: u32,
+    impl_id: u32,
+    rev_id: u32,
+    headless_compute_sku: bool,
+    out: &mut [u8],
+) {
+    use crate::gpu::chip_arch::ArchFamily;
+    use providers::class_db::{self, DisplayFuse, Stage};
+
+    const R580_CLASS_LIST_MAX: usize =
+        (UMDRIVERPRIVATE_OFF_DRV_VER_580 - UMDRIVERPRIVATE_OFF_CLASS_LIST_580) / 4;
+    let list_buf = &mut out[UMDRIVERPRIVATE_OFF_CLASS_LIST_580..UMDRIVERPRIVATE_OFF_DRV_VER_580];
+    let count: u32 = match identity.map(|id| id.arch_family) {
+        Some(ArchFamily::Blackwell2) | None => {
+            let n = classes::GB202.len().min(R580_CLASS_LIST_MAX);
+            for (slot, &cls) in list_buf
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&classes::GB202[..n])
+            {
+                slot.copy_from_slice(&cls.to_le_bytes());
+            }
+            n as u32
+        }
+        Some(ArchFamily::Ada) => {
+            // 580.178.04 AD10x CPU-RM class database (exact order, consecutive duplicates skipped).
+            let mut n = 0usize;
+            let mut prev = 0u32;
+            for &(cls, _) in crate::gpu::class_db_580::CHIPS[0].classes {
+                if cls == prev {
+                    continue;
+                }
+                if n < R580_CLASS_LIST_MAX {
+                    let off = n * 4;
+                    list_buf[off..off + 4].copy_from_slice(&cls.to_le_bytes());
+                    n += 1;
+                }
+                prev = cls;
+            }
+            n as u32
+        }
+        Some(
+            ArchFamily::Volta
+            | ArchFamily::Turing
+            | ArchFamily::Ampere
+            | ArchFamily::Hopper
+            | ArchFamily::Pascal
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2,
+        ) => {
+            let stage = if headless_compute_sku {
+                Stage::Swept(DisplayFuse { jtag: 0, fuse: 1 })
+            } else {
+                Stage::Constructed
+            };
+            class_db::class_list_for_arch(
+                [arch_id, impl_id, rev_id],
+                stage,
+                R580_CLASS_LIST_MAX as u32,
+                list_buf,
+            )
+            .unwrap_or(0)
+        }
+        Some(_) => {
+            const MINIMAL: [u32; 3] = [0x90f1, 0x2080, 0x0080];
+            for (slot, &cls) in list_buf.as_chunks_mut::<4>().0.iter_mut().zip(&MINIMAL) {
+                slot.copy_from_slice(&cls.to_le_bytes());
+            }
+            MINIMAL.len() as u32
+        }
+    };
+    out[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
+        .copy_from_slice(&count.to_le_bytes());
 }
 
 /// Slot 0 of the cached ZCULL table, from the chip's own firmware reply.
@@ -3543,6 +3626,142 @@ pub fn fill_umdriver_private_with_inventory(
         out[0x00b0..0x00b4].copy_from_slice(&vid_khz.to_le_bytes());
     }
 
+    if out.len() == UMDRIVERPRIVATE_SIZE_582 {
+        // Live-verified [O] R580 (`581.80`, `0xC115` B) layout observed simultaneously on
+        // real Volta (`GV100GL-B`, `0x1DF0`, MCDM) and Ada (`AD106-A`, `0x2803`, WDDM).
+        // Handled exclusively before the R621 block so R580's `-0x01`-shifted GR cache
+        // (`+0x01EA`) and R580 board/GPU IDs (`+0x3C95..+0x3CF8`) never collide with R621 offsets.
+        let specs = controls::chip_specs(identity);
+        let quirks = crate::gpu::vbios_devinit::BoardSkuQuirks::for_sku(
+            arch_id >> 4,
+            impl_id,
+            specs.pci_device_id,
+        );
+
+        // Cached `NV2080_CTRL_GR_INFO[63]` table at R580 offset `+0x01EA..+0x03E2`
+        // (shifted `-0x01` from R621's `+0x01EB`):
+        // entry 0x08 data = +0x022E (`SM_COUNT`), entry 0x0C data = +0x024E (`SM_ARCH`),
+        // entry 0x0D data = +0x0256 (`WARPS_PER_SM`), entry 0x1D data = +0x02D6 (`TOTAL_LANES`).
+        {
+            const GR_CACHE_OFF_580: usize = 0x01ea;
+            const GR_CACHE_COUNT: usize = 63;
+            for i in 0..GR_CACHE_COUNT {
+                let off = GR_CACHE_OFF_580 + i * 8;
+                out[off..off + 4].copy_from_slice(&(i as u32).to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            }
+            fill_gr_info_entries(
+                identity,
+                &mut out[GR_CACHE_OFF_580..GR_CACHE_OFF_580 + GR_CACHE_COUNT * 8],
+            );
+        }
+
+        let sm_count = specs.sm_count;
+        let warps_per_sm = if sm_count == 0 {
+            0
+        } else {
+            (specs.max_threads_per_sm / 32).max(32)
+        };
+        let (sm_arch_id, cores_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
+            Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 64),
+            Some(crate::gpu::chip_arch::ArchFamily::Turing) => (0x0700, 64),
+            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => {
+                let cores = if identity.is_some_and(|id| id.boot_id.implementation == 0) {
+                    64
+                } else {
+                    128
+                };
+                (0x0809, cores)
+            }
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, 128),
+            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => (0x0900, 128),
+            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => (0x0a04, 128),
+            Some(_) => (0, if sm_count == 0 { 0 } else { 128 }),
+        };
+        let total_lanes = sm_count.saturating_mul(cores_per_sm);
+        out[UMDRIVERPRIVATE_OFF_SM_COUNT_580..UMDRIVERPRIVATE_OFF_SM_COUNT_580 + 4]
+            .copy_from_slice(&sm_count.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_SM_ARCH_580..UMDRIVERPRIVATE_OFF_SM_ARCH_580 + 4]
+            .copy_from_slice(&sm_arch_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580..UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580 + 4]
+            .copy_from_slice(&warps_per_sm.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_TOTAL_LANES_580..UMDRIVERPRIVATE_OFF_TOTAL_LANES_580 + 4]
+            .copy_from_slice(&total_lanes.to_le_bytes());
+
+        // Cached `NV2080_CTRL_FB_INFO[69]` table at `+0x11AB..+0x13D3`.
+        {
+            const FB_CACHE_OFF: usize = 0x11ab;
+            const FB_CACHE_COUNT: usize = 69;
+            let vram_kb: u32 = if controls::specs_are_gb202(identity) {
+                capabilities::GB202_RAM_KIB
+            } else {
+                specs.vram_mb.saturating_mul(1024)
+            };
+            for i in 0..FB_CACHE_COUNT {
+                let off = FB_CACHE_OFF + i * 8;
+                let idx = i as u32;
+                let val = capabilities::fb_entry_for_chip(idx, identity, vram_kb);
+                out[off..off + 4].copy_from_slice(&idx.to_le_bytes());
+                out[off + 4..off + 8].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        out[UMDRIVERPRIVATE_OFF_GPU_IDS_580..UMDRIVERPRIVATE_OFF_GPU_IDS_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_A_580..UMDRIVERPRIVATE_OFF_BOARD_ID_A_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_BOARD_ID_B_580..UMDRIVERPRIVATE_OFF_BOARD_ID_B_580 + 4]
+            .copy_from_slice(&gpu_id.to_le_bytes());
+
+        let vram_bytes: u64 = if controls::specs_are_gb202(identity) {
+            32_607u64 * 1024 * 1024
+        } else {
+            u64::from(specs.vram_mb) << 20
+        };
+        out[UMDRIVERPRIVATE_OFF_VRAM_BYTES_580..UMDRIVERPRIVATE_OFF_VRAM_BYTES_580 + 8]
+            .copy_from_slice(&vram_bytes.to_le_bytes());
+
+        write_r580_class_list(
+            identity,
+            arch_id,
+            impl_id,
+            rev_id,
+            quirks.headless_compute_sku,
+            out,
+        );
+        out[UMDRIVERPRIVATE_OFF_DRV_VER_580..UMDRIVERPRIVATE_OFF_DRV_VER_580 + 4]
+            .copy_from_slice(&58180u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_TILED_580..UMDRIVERPRIVATE_OFF_D3D12_TILED_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580 + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        // Live [O] stock 581.80: WDDM display adapter (AD106-A 0x2803) reports 1;
+        // MCDM compute-only adapter (GV100GL-B 0x1DF0) reports 0.
+        let heap_tier2 = u32::from(!quirks.headless_compute_sku);
+        out[UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580..UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580 + 4]
+            .copy_from_slice(&heap_tier2.to_le_bytes());
+
+        let name = identity
+            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
+            .as_bytes();
+        for (i, &b) in name.iter().take(63).enumerate() {
+            let off = UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580 + i * 2;
+            out[off] = b;
+            out[off + 1] = 0;
+        }
+        let chip_str = identity
+            .map_or("GB202-A", |id| id.chip_short_name())
+            .as_bytes();
+        let sn_len = chip_str.len().min(31);
+        out[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
+            ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + sn_len]
+            .copy_from_slice(&chip_str[..sn_len]);
+        out[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + sn_len] = 0;
+        return Ok(());
+    }
+
     // GB203 shares the capability blocks; its board-specific words come from GSP-RM.
     let single_gb202 = out.len() == UMDRIVERPRIVATE_SIZE_621
         && ((arch_id, impl_id) == (0x1b0, 2) || capabilities::gb202(identity));
@@ -3676,105 +3895,6 @@ pub fn fill_umdriver_private_with_inventory(
         if out.len() >= 0x7803 {
             write_node_table(&mut out[0x7327..0x7803]);
         }
-    }
-    if out.len() == UMDRIVERPRIVATE_SIZE_582 {
-        // Live-verified [O] R580 (`581.80`, `0xC115` B) field offsets observed simultaneously on
-        // real Volta (`GV100GL-B`, `0x1DF0`, MCDM) and Ada (`AD106-A`, `0x2803`, WDDM).
-        let specs = controls::chip_specs(identity);
-        let (sm_arch_id, sm_count, warps_per_sm, cores_per_sm): (u32, u32, u32, u32) =
-            match identity.map(|id| id.arch_family) {
-                Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, specs.sm_count, 64, 64),
-                Some(crate::gpu::chip_arch::ArchFamily::Ada) => (0x0809, specs.sm_count, 48, 128),
-                Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
-                    (0x0900, specs.sm_count, 64, 128)
-                }
-                Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => {
-                    (0x0a04, specs.sm_count, 48, 128)
-                }
-                Some(_) => (0, specs.sm_count, 0, 0),
-            };
-        let total_lanes = sm_count.saturating_mul(cores_per_sm);
-        out[UMDRIVERPRIVATE_OFF_SM_COUNT_580..UMDRIVERPRIVATE_OFF_SM_COUNT_580 + 4]
-            .copy_from_slice(&sm_count.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_SM_ARCH_580..UMDRIVERPRIVATE_OFF_SM_ARCH_580 + 4]
-            .copy_from_slice(&sm_arch_id.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580..UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580 + 4]
-            .copy_from_slice(&warps_per_sm.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_TOTAL_LANES_580..UMDRIVERPRIVATE_OFF_TOTAL_LANES_580 + 4]
-            .copy_from_slice(&total_lanes.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_GPU_IDS_580..UMDRIVERPRIVATE_OFF_GPU_IDS_580 + 4]
-            .copy_from_slice(&gpu_id.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_BOARD_ID_A_580..UMDRIVERPRIVATE_OFF_BOARD_ID_A_580 + 4]
-            .copy_from_slice(&gpu_id.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_BOARD_ID_B_580..UMDRIVERPRIVATE_OFF_BOARD_ID_B_580 + 4]
-            .copy_from_slice(&gpu_id.to_le_bytes());
-
-        let vram_bytes: u64 = if controls::specs_are_gb202(identity) {
-            32_607u64 * 1024 * 1024
-        } else {
-            u64::from(specs.vram_mb) << 20
-        };
-        out[UMDRIVERPRIVATE_OFF_VRAM_BYTES_580..UMDRIVERPRIVATE_OFF_VRAM_BYTES_580 + 8]
-            .copy_from_slice(&vram_bytes.to_le_bytes());
-
-        let classes: &[u32] = match identity.map(|id| id.arch_family) {
-            Some(crate::gpu::chip_arch::ArchFamily::Volta) => {
-                &[0xc3c0, 0xc397, 0xc3b5, 0xc36f, 0x90f1, 0x2080, 0x0080]
-            }
-            Some(crate::gpu::chip_arch::ArchFamily::Turing) => &[
-                0xc5c0, 0xc597, 0xc5b5, 0xc46f, 0xc461, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
-                0xa0bc, 0xc4b0,
-            ],
-            Some(crate::gpu::chip_arch::ArchFamily::Ampere) => &[
-                0xc7c0, 0xc797, 0xc7b5, 0xc6b5, 0xc56f, 0x902d, 0xa140, 0x90f1, 0x2080, 0x0080,
-                0xa0bc, 0xc6b0,
-            ],
-            Some(crate::gpu::chip_arch::ArchFamily::Hopper) => {
-                &[0xcbc0, 0xcb97, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
-            }
-            Some(crate::gpu::chip_arch::ArchFamily::Ada) => {
-                &[0xc9c0, 0xc997, 0xc8b5, 0xc86f, 0x90f1, 0x2080, 0x0080]
-            }
-            Some(crate::gpu::chip_arch::ArchFamily::Blackwell2) | None => &[
-                0xcec0, 0xce97, 0xcab5, 0xca6f, 0xceb5, 0xc96f, 0x902d, 0xa140, 0x90f1, 0x2080,
-                0x0080,
-            ],
-            Some(_) => &[0x90f1, 0x2080, 0x0080],
-        };
-        out[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
-            .copy_from_slice(&(classes.len() as u32).to_le_bytes());
-        for (i, &cls) in classes.iter().enumerate() {
-            let off = UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + i * 4;
-            out[off..off + 4].copy_from_slice(&cls.to_le_bytes());
-        }
-        out[UMDRIVERPRIVATE_OFF_DRV_VER_580..UMDRIVERPRIVATE_OFF_DRV_VER_580 + 4]
-            .copy_from_slice(&58180u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_D3D12_TILED_580..UMDRIVERPRIVATE_OFF_D3D12_TILED_580 + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580 + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580..UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580 + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-        out[UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580..UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580 + 4]
-            .copy_from_slice(&1u32.to_le_bytes());
-
-        let name = identity
-            .map_or("NVIDIA GeForce RTX 5090", |id| id.display_name())
-            .as_bytes();
-        for (i, &b) in name.iter().take(63).enumerate() {
-            let off = UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580 + i * 2;
-            out[off] = b;
-            out[off + 1] = 0;
-        }
-        let chip_str = identity
-            .map_or("GB202-A", |id| id.chip_short_name())
-            .as_bytes();
-        let sn_len = chip_str.len().min(31);
-        out[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
-            ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + sn_len]
-            .copy_from_slice(&chip_str[..sn_len]);
-        out[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + sn_len] = 0;
-        return Ok(());
     }
     if out.len() >= UMDRIVERPRIVATE_SIZE_621 {
         // Total local VRAM in bytes at `+0xb968` (`nvdxgdmal64.dll` `0x180004095` -> `cuDeviceTotalMem_v2`).
@@ -7079,15 +7199,25 @@ pub(crate) mod tests {
             ),
             32u64 * 1024 * 1024 * 1024
         );
-        assert_eq!(
-            u32::from_le_bytes(
-                r580_buf
-                    [UMDRIVERPRIVATE_OFF_CLASS_LIST_580..UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + 4]
-                    .try_into()
-                    .unwrap()
-            ),
-            0xc3c0
-        );
+        let r580_cls_count = u32::from_le_bytes(
+            r580_buf[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        assert_eq!(r580_cls_count, 99);
+        let r580_classes: std::vec::Vec<u32> = (0..r580_cls_count)
+            .map(|i| {
+                let off = UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + i * 4;
+                u32::from_le_bytes(r580_buf[off..off + 4].try_into().unwrap())
+            })
+            .collect();
+        assert!(r580_classes.contains(&0xc3c0));
+        assert!(r580_classes.contains(&0xc397));
+        assert!(r580_classes.contains(&0xc3b5));
+        assert!(r580_classes.contains(&0xc36f));
+        assert!(r580_classes.contains(&0x90f1));
+        assert!(r580_classes.contains(&0x2080));
+        assert!(r580_classes.contains(&0x0080));
         assert_eq!(
             u32::from_le_bytes(
                 r580_buf[UMDRIVERPRIVATE_OFF_DRV_VER_580..UMDRIVERPRIVATE_OFF_DRV_VER_580 + 4]
@@ -7101,6 +7231,190 @@ pub(crate) mod tests {
                 ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 6],
             b"GV100\0"
         );
+
+        // 2b. Live-verified [O] R580 (581.80, 0xC115) wire parity for 0x1DF0 (GV100GL-B, MCDM),
+        //     0x2803 (AD106-A, WDDM), Turing (TU102), and Ampere (GA100 / GA102).
+        let rd32 =
+            |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let rd64 =
+            |buf: &[u8], off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        let read_utf16_ascii = |buf: &[u8], off: usize| -> std::vec::Vec<u8> {
+            let mut s = std::vec::Vec::new();
+            for i in 0..63 {
+                let lo = buf[off + i * 2];
+                let hi = buf[off + i * 2 + 1];
+                if lo == 0 && hi == 0 {
+                    break;
+                }
+                assert_eq!(hi, 0);
+                s.push(lo);
+            }
+            s
+        };
+        let read_r580_classes = |buf: &[u8]| -> std::vec::Vec<u32> {
+            let n = rd32(buf, UMDRIVERPRIVATE_OFF_CLASS_COUNT_580) as usize;
+            (0..n)
+                .map(|i| rd32(buf, UMDRIVERPRIVATE_OFF_CLASS_LIST_580 + i * 4))
+                .collect()
+        };
+
+        // Tesla PG500-216 (GV100GL-B, 0x1DF0, MCDM)
+        let pg500_boot42 = (0x140 << 20) | (0xa << 16) | (0x1 << 12);
+        let pg500 = ProbedIdentity {
+            boot0: gv100_boot0,
+            boot42: pg500_boot42,
+            boot_id: BootId::decode(gv100_boot0, pg500_boot42),
+            arch_family: ArchFamily::Volta,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: None,
+            pci_device_id: 0x1df0,
+            pci_subsys_id: 0x13f5_10de,
+        };
+        let mut pg500_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+        fill_umdriver_private(Some(pg500), 2, 0x2400, &mut pg500_buf).unwrap();
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_ADAPTER_ID), 1);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_SM_COUNT_580), 72);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_SM_ARCH_580), 0x0700);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580), 64);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_TOTAL_LANES_580), 4608);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_GPU_IDS_580), 0x2400);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_BOARD_ID_A_580), 0x2400);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_BOARD_ID_B_580), 0x2400);
+        assert_eq!(
+            rd64(&pg500_buf, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580),
+            32u64 << 30
+        );
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_DRV_VER_580), 58180);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_D3D12_TILED_580), 1);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_D3D12_ENABLE_A_580), 1);
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_D3D12_ENABLE_B_580), 1);
+        assert_eq!(
+            rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580),
+            0
+        );
+        assert_eq!(
+            read_utf16_ascii(&pg500_buf, UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580),
+            b"Tesla PG500-216"
+        );
+        assert_eq!(
+            &pg500_buf[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
+                ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 10],
+            b"GV100GL-B\0"
+        );
+        let pg500_classes = read_r580_classes(&pg500_buf);
+        assert_eq!(pg500_classes.len(), 99);
+        assert!(pg500_classes.contains(&0xc3c0));
+        assert!(!pg500_classes.contains(&0xc370));
+        // Verify R580 GR_CACHE at +0x01EA has intact indices (no R621 +0x01EB off-by-1 overlap)
+        // and no duplicate R621 board/GPU IDs or R621 driver version leaked into 0xC115.
+        for i in 0..63usize {
+            assert_eq!(rd32(&pg500_buf, 0x01ea + i * 8), i as u32);
+        }
+        assert!(pg500_buf[0x3df8..0x3e48].iter().all(|&b| b == 0));
+        assert_eq!(rd32(&pg500_buf, UMDRIVERPRIVATE_OFF_DRV_VER_621), 0);
+
+        // GeForce RTX 4060 Ti (AD106-A, 0x2803, WDDM)
+        let ad106_boot42 = (0x196 << 20) | (0xa << 16) | (0x1 << 12);
+        let ad106 = ProbedIdentity {
+            boot0: 0,
+            boot42: ad106_boot42,
+            boot_id: BootId::decode(0, ad106_boot42),
+            arch_family: ArchFamily::Ada,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0x2803,
+            pci_subsys_id: 0x5152_1462,
+        };
+        let mut ad106_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+        fill_umdriver_private(Some(ad106), 1, 0x2d00, &mut ad106_buf).unwrap();
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_ADAPTER_ID), 0);
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_SM_COUNT_580), 34);
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_SM_ARCH_580), 0x0809);
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580), 48);
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_TOTAL_LANES_580), 4352);
+        assert_eq!(rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_GPU_IDS_580), 0x2d00);
+        assert_eq!(
+            rd64(&ad106_buf, UMDRIVERPRIVATE_OFF_VRAM_BYTES_580),
+            0x1_ffc0_0000
+        );
+        assert_eq!(
+            rd32(&ad106_buf, UMDRIVERPRIVATE_OFF_D3D12_HEAP_TIER2_580),
+            1
+        );
+        assert_eq!(
+            read_utf16_ascii(&ad106_buf, UMDRIVERPRIVATE_OFF_ADAPTER_NAME_580),
+            b"NVIDIA GeForce RTX 4060 Ti"
+        );
+        assert_eq!(
+            &ad106_buf[UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580
+                ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 8],
+            b"AD106-A\0"
+        );
+        let ad106_classes = read_r580_classes(&ad106_buf);
+        assert!(ad106_classes.len() >= 120);
+        assert!(ad106_classes.contains(&0xc9c0));
+        assert!(ad106_classes.contains(&0xc997));
+        assert!(ad106_classes.contains(&0xc56f));
+        assert!(ad106_classes.contains(&0xc7b5));
+        assert!(ad106_classes.contains(&0x90f1));
+        assert!(ad106_classes.contains(&0x2080));
+        assert!(ad106_classes.contains(&0x0080));
+        for i in 0..63usize {
+            assert_eq!(rd32(&ad106_buf, 0x01ea + i * 8), i as u32);
+        }
+        assert!(ad106_buf[0x3df8..0x3e48].iter().all(|&b| b == 0));
+
+        // Turing (TU102) & Ampere (GA100 / GA102) R580 SM geometry and class lists
+        for (chip_id, family, exp_arch, exp_sms, exp_warps, exp_lanes, exp_compute_cls) in [
+            (
+                0x162u32,
+                ArchFamily::Turing,
+                0x0700u32,
+                68u32,
+                32u32,
+                68 * 64,
+                0xc5c0u32,
+            ),
+            (
+                0x170u32,
+                ArchFamily::Ampere,
+                0x0809u32,
+                108u32,
+                64u32,
+                108 * 64,
+                0xc6c0u32,
+            ),
+            (
+                0x172u32,
+                ArchFamily::Ampere,
+                0x0809u32,
+                82u32,
+                48u32,
+                82 * 128,
+                0xc7c0u32,
+            ),
+        ] {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            let id = ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: GspAbiVersion::R580,
+                gsp_firmware: Some("gsp_ga10x.bin"),
+                pci_device_id: 0,
+                pci_subsys_id: 0,
+            };
+            let mut buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+            fill_umdriver_private(Some(id), 1, 0x0100, &mut buf).unwrap();
+            assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_SM_COUNT_580), exp_sms);
+            assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_SM_ARCH_580), exp_arch);
+            assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_WARPS_PER_SM_580), exp_warps);
+            assert_eq!(rd32(&buf, UMDRIVERPRIVATE_OFF_TOTAL_LANES_580), exp_lanes);
+            let cls = read_r580_classes(&buf);
+            assert!(cls.len() >= 90);
+            assert!(cls.contains(&exp_compute_cls));
+        }
 
         // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];

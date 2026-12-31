@@ -443,8 +443,14 @@ impl ProbedIdentity {
     }
 
     /// Short silicon codename matching stock RM `GET_SHORT_NAME_STRING`
-    /// (`[O]` stock `621.47`: `"GB202-A"` on RTX 5090, `"GB206-A"` on RTX 5060 per #142).
+    /// (`[O]` stock `621.47`: `"GB202-A"` on RTX 5090, `"GB206-A"` on RTX 5060 per #142;
+    /// `[O]` stock `581.80`: `"GV100GL-B"` on Tesla PG500-216 `0x1df0`, `"AD106-A"` on RTX 4060 Ti `0x2803`).
     pub fn chip_short_name(&self) -> &'static str {
+        match self.pci_device_id {
+            0x1df0 => return "GV100GL-B",
+            0x2803 => return "AD106-A",
+            _ => {}
+        }
         match self.boot_id.chip_id {
             0x1b2 => "GB202-A",
             0x1b6 => "GB206-A",

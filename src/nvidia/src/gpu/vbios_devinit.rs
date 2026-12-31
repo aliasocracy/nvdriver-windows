@@ -1747,6 +1747,7 @@ impl BoardSkuQuirks {
                 | 0x1db5
                 | 0x1db6
                 | 0x1db8
+                | 0x1df0
                 | 0x1e09
                 | 0x1eb8
                 | 0x1f0b
