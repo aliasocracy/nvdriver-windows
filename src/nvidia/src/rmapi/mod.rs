@@ -3657,11 +3657,7 @@ pub fn fill_umdriver_private_with_inventory(
         }
 
         let sm_count = specs.sm_count;
-        let warps_per_sm = if sm_count == 0 {
-            0
-        } else {
-            (specs.max_threads_per_sm / 32).max(32)
-        };
+        let warps_per_sm = (specs.max_threads_per_sm / 32).max(32);
         let (sm_arch_id, cores_per_sm): (u32, u32) = match identity.map(|id| id.arch_family) {
             Some(crate::gpu::chip_arch::ArchFamily::Volta) => (0x0700, 64),
             Some(crate::gpu::chip_arch::ArchFamily::Turing) => (0x0700, 64),
@@ -7364,7 +7360,7 @@ pub(crate) mod tests {
         }
         assert!(ad106_buf[0x3df8..0x3e48].iter().all(|&b| b == 0));
 
-        // Turing (TU102) & Ampere (GA100 / GA102) R580 SM geometry and class lists
+        // Turing (TU102), Ampere (GA100 / GA102), and unmeasured GB203 R580 SM geometry
         for (chip_id, family, exp_arch, exp_sms, exp_warps, exp_lanes, exp_compute_cls) in [
             (
                 0x162u32,
@@ -7392,6 +7388,15 @@ pub(crate) mod tests {
                 48u32,
                 82 * 128,
                 0xc7c0u32,
+            ),
+            (
+                0x1b3u32,
+                ArchFamily::Blackwell2,
+                0x0a04u32,
+                0u32,
+                48u32,
+                0u32,
+                0xcec0u32,
             ),
         ] {
             let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
