@@ -3441,13 +3441,9 @@ fn write_r580_class_list(
             )
             .unwrap_or(0)
         }
-        Some(_) => {
-            const MINIMAL: [u32; 3] = [0x90f1, 0x2080, 0x0080];
-            for (slot, &cls) in list_buf.as_chunks_mut::<4>().0.iter_mut().zip(&MINIMAL) {
-                slot.copy_from_slice(&cls.to_le_bytes());
-            }
-            MINIMAL.len() as u32
-        }
+        // Architectures without a verified class database report 0 rather than
+        // advertising an unverified placeholder class list.
+        Some(_) => 0,
     };
     out[UMDRIVERPRIVATE_OFF_CLASS_COUNT_580..UMDRIVERPRIVATE_OFF_CLASS_COUNT_580 + 4]
         .copy_from_slice(&count.to_le_bytes());
@@ -7297,6 +7293,8 @@ pub(crate) mod tests {
                 ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 10],
             b"GV100GL-B\0"
         );
+        // Repository's existing swept Volta class table (`providers::class_db`, 99 classes;
+        // not yet a full 144-class Windows 581.80 capture).
         let pg500_classes = read_r580_classes(&pg500_buf);
         assert_eq!(pg500_classes.len(), 99);
         assert!(pg500_classes.contains(&0xc3c0));
@@ -7346,6 +7344,8 @@ pub(crate) mod tests {
                 ..UMDRIVERPRIVATE_OFF_CHIP_SHORT_NAME_580 + 8],
             b"AD106-A\0"
         );
+        // Repository's existing 580.178.04 AD10x class table (`class_db_580`, not yet a
+        // full 144-class Windows 581.80 capture).
         let ad106_classes = read_r580_classes(&ad106_buf);
         assert!(ad106_classes.len() >= 120);
         assert!(ad106_classes.contains(&0xc9c0));
@@ -7420,6 +7420,23 @@ pub(crate) mod tests {
             assert!(cls.len() >= 90);
             assert!(cls.contains(&exp_compute_cls));
         }
+
+        // Architectures without a verified class database report 0 classes (no placeholder list).
+        let gb100_boot42 = (0x1a0 << 20) | (0xa << 16) | (0x1 << 12);
+        let gb100 = ProbedIdentity {
+            boot0: 0,
+            boot42: gb100_boot42,
+            boot_id: BootId::decode(0, gb100_boot42),
+            arch_family: ArchFamily::Blackwell1,
+            gsp_abi: GspAbiVersion::R580,
+            gsp_firmware: Some("gsp_ga10x.bin"),
+            pci_device_id: 0,
+            pci_subsys_id: 0,
+        };
+        let mut gb100_buf = vec![0u8; UMDRIVERPRIVATE_SIZE_582];
+        fill_umdriver_private(Some(gb100), 1, 0x0100, &mut gb100_buf).unwrap();
+        assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_CLASS_COUNT_580), 0);
+        assert_eq!(rd32(&gb100_buf, UMDRIVERPRIVATE_OFF_CLASS_LIST_580), 0);
 
         // 3. QueryAdapterInfo GpuMmuCaps (exact WDK 0x18B 4-level 47-bit for GB202) + PageTableLevelDesc + DriverCaps + Segment4 + NodeMetadata
         let mut mmu_raw = [0u8; QueryGpuMmuCaps::SIZE];

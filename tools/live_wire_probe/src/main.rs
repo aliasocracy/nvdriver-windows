@@ -609,45 +609,63 @@ fn probe_nv_admin_device() -> Option<u32> {
                         .unwrap();
                         dbuf[NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE..]
                             .copy_from_slice(&dev_params);
-                        if send_admin_escape(h, adapter_id, &mut dbuf).is_ok() {
-                            let dres = RmAllocInlineHeader::decode(
-                                &dbuf[NVL_ESC_HEADER_BYTES
-                                    ..NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE],
-                            )
-                            .unwrap();
-                            println!(
-                                "  [NvAdmin] AllocDeviceInline(0x80, 56B): status=0x{:08x}",
-                                dres.status
-                            );
-                            if dres.status == 0 {
-                                let _ = probe_admin_rm_control_inline(
-                                    h,
-                                    adapter_id,
-                                    h_client,
-                                    h_dev,
-                                    0x0080_0280,
-                                    &[0u8; 4],
-                                    "NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES",
+                        let device_ok = match send_admin_escape(h, adapter_id, &mut dbuf) {
+                            Ok(_) => {
+                                let dres = RmAllocInlineHeader::decode(
+                                    &dbuf[NVL_ESC_HEADER_BYTES
+                                        ..NVL_ESC_HEADER_BYTES + RmAllocInlineHeader::SIZE],
+                                )
+                                .unwrap();
+                                println!(
+                                    "  [NvAdmin] AllocDeviceInline(0x80, 56B): status=0x{:08x}",
+                                    dres.status
                                 );
-                                let _ = probe_admin_rm_control_inline(
-                                    h,
-                                    adapter_id,
-                                    h_client,
-                                    h_dev,
-                                    0x0080_0289,
-                                    &[0u8; 8],
-                                    "NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE",
-                                );
-                                let _ = probe_admin_rm_control_inline(
-                                    h,
-                                    adapter_id,
-                                    h_client,
-                                    h_dev,
-                                    0x0080_1713,
-                                    &[0u8; 2],
-                                    "NV0080_CTRL_CMD_FIFO_GET_CAPS_V2",
-                                );
+                                if dres.status == 0 {
+                                    let _ = probe_admin_rm_control_inline(
+                                        h,
+                                        adapter_id,
+                                        h_client,
+                                        h_dev,
+                                        0x0080_0280,
+                                        &[0u8; 4],
+                                        "NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES",
+                                    );
+                                    let _ = probe_admin_rm_control_inline(
+                                        h,
+                                        adapter_id,
+                                        h_client,
+                                        h_dev,
+                                        0x0080_0289,
+                                        &[0u8; 8],
+                                        "NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE",
+                                    );
+                                    let _ = probe_admin_rm_control_inline(
+                                        h,
+                                        adapter_id,
+                                        h_client,
+                                        h_dev,
+                                        0x0080_1713,
+                                        &[0u8; 2],
+                                        "NV0080_CTRL_CMD_FIFO_GET_CAPS_V2",
+                                    );
+                                    true
+                                } else {
+                                    eprintln!(
+                                        "  [NvAdmin] Skipping AllocSubdeviceInline for gpu_id=0x{gpu_id:08x}: AllocDeviceInline returned status=0x{:08x}",
+                                        dres.status
+                                    );
+                                    false
+                                }
                             }
+                            Err(e) => {
+                                eprintln!(
+                                    "  [NvAdmin] AllocDeviceInline(0x80, 56B) FAILED for gpu_id=0x{gpu_id:08x}: err={e}; skipping AllocSubdeviceInline"
+                                );
+                                false
+                            }
+                        };
+                        if !device_ok {
+                            continue;
                         }
 
                         // Alloc NV20_SUBDEVICE_0 (0x2080) via 0x0500002a (RM_ALLOC_INLINE, 4B NV2080_ALLOC_PARAMETERS)
@@ -912,9 +930,23 @@ fn main() {
                 );
                 list
             }
-            _ => enumerate_adapters2(),
+            Ok(_) => {
+                eprintln!(
+                    "  [D3DKMT] Warning: D3DKMTEnumAdapters3 returned 0 adapters; falling back to D3DKMTEnumAdapters2 (MCDM compute-only adapters will be omitted)"
+                );
+                enumerate_adapters2()
+            }
+            Err(err) => {
+                eprintln!(
+                    "  [D3DKMT] Warning: {err}; falling back to D3DKMTEnumAdapters2 (MCDM compute-only adapters will be omitted)"
+                );
+                enumerate_adapters2()
+            }
         }
     } else {
+        eprintln!(
+            "  [D3DKMT] Warning: D3DKMTEnumAdapters3 unavailable in gdi32.dll; falling back to D3DKMTEnumAdapters2 (MCDM compute-only adapters will be omitted)"
+        );
         enumerate_adapters2()
     };
 
